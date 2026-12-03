@@ -5,17 +5,43 @@
   const STATUS_OPTIONS = ['Solicitada', 'Em Andamento', 'Concluída', 'Cancelada'];
 
   const SELECT = `
-    id, status, data_hora, origem, destino, passageiro_carga,
-    km_inicial, km_final, km_total, valor_cliente, valor_repasse,
-    clientes (razao_social_nome, cnpj_cpf),
+    id, status, data_hora, cliente_id, solicitante_tipo, solicitante_id, origem, destino, passageiro_carga,
+    km_inicial, km_final, km_total, km_total_rotas, valor_cliente, valor_repasse,
+    clientes (id, razao_social_nome, cnpj_cpf),
+    empresas (id, razao_social_nome, cnpj_cpf),
     motoristas (nome, chave_pix, tipo),
     veiculos (placa, modelo, marca),
     tipos_servico (nome),
     gastos_servico (id, categoria, valor, observacao)`;
 
   let filters = { start: '', end: '', status: '', cliente: '', motorista: '' };
-  let lookups = { clientes: [], motoristas: [] };
+  let lookups = { clientes: [], empresas: [], motoristas: [] };
   let cache = [];
+
+  function solicitanteLabel(o) {
+    if (o.solicitante_tipo === 'empresa' && o.empresas) return o.empresas.razao_social_nome;
+    if (o.solicitante_tipo === 'cliente') {
+      if (o.clientes && (!o.solicitante_id || Number(o.clientes.id) === Number(o.solicitante_id))) return o.clientes.razao_social_nome;
+      return '—';
+    }
+    return o.clientes ? o.clientes.razao_social_nome : (o.empresas ? o.empresas.razao_social_nome : '—');
+  }
+
+  function solicitanteDoc(o) {
+    if (o.solicitante_tipo === 'empresa') return o.empresas ? o.empresas.cnpj_cpf || '' : '';
+    if (o.solicitante_tipo === 'cliente') return o.clientes ? o.clientes.cnpj_cpf || '' : '';
+    return o.clientes ? o.clientes.cnpj_cpf || '' : (o.empresas ? o.empresas.cnpj_cpf || '' : '');
+  }
+
+  function solicitanteOptions() {
+    const prefixed = (items, prefix) =>
+      (items || [])
+        .map((i) => `<option value="${prefix}:${i.id}">${U.escape(i.razao_social_nome)}</option>`)
+        .join('');
+    return '<option value="">Todos</option>' +
+      `<optgroup label="Empresas">${prefixed(lookups.empresas, 'empresa')}</optgroup>` +
+      `<optgroup label="Clientes">${prefixed(lookups.clientes, 'cliente')}</optgroup>`;
+  }
 
   function totalsFor(o) {
     const gastos = U.sum(o.gastos_servico, (g) => g.valor);
@@ -28,7 +54,7 @@
     const totalCliente = U.sum(cache, (o) => o.valor_cliente);
     const totalRepasse = U.sum(cache, (o) => o.valor_repasse);
     const totalGastos = U.sum(cache, (o) => U.sum(o.gastos_servico, (g) => g.valor));
-    const totalKm = U.sum(cache, (o) => o.km_total);
+    const totalKm = U.sum(cache, (o) => (Number(o.km_total_rotas) > 0 ? o.km_total_rotas : o.km_total));
     return {
       count: cache.length,
       totalCliente,
@@ -45,7 +71,17 @@
     if (filters.start) query = query.gte('data_hora', U.startOfDayISO(filters.start));
     if (filters.end) query = query.lte('data_hora', U.endOfDayISO(filters.end));
     if (filters.status) query = query.eq('status', filters.status);
-    if (filters.cliente) query = query.eq('cliente_id', Number(filters.cliente));
+    if (filters.cliente) {
+      const [tipo, idRaw] = String(filters.cliente).split(':');
+      const id = Number(idRaw);
+      if ((tipo === 'cliente' || tipo === 'empresa') && Number.isFinite(id)) {
+        if (tipo === 'empresa') {
+          query = query.eq('solicitante_tipo', 'empresa').eq('solicitante_id', id);
+        } else {
+          query = query.or(`and(solicitante_tipo.eq.cliente,solicitante_id.eq.${id}),and(solicitante_tipo.is.null,cliente_id.eq.${id})`);
+        }
+      }
+    }
     if (filters.motorista) query = query.eq('motorista_id', Number(filters.motorista));
     return query;
   }
@@ -93,11 +129,11 @@
           <tr>
             <td class="whitespace-nowrap font-semibold text-slate-700">#${o.id}</td>
             <td class="whitespace-nowrap text-xs">${U.date(o.data_hora)}</td>
-            <td class="max-w-[150px] truncate">${U.escape(o.clientes ? o.clientes.razao_social_nome : '—')}</td>
+            <td class="max-w-[150px] truncate">${U.escape(solicitanteLabel(o))}</td>
             <td class="max-w-[120px] truncate">${U.escape(o.motoristas ? o.motoristas.nome : '—')}</td>
             <td class="hidden whitespace-nowrap font-mono text-xs lg:table-cell">${U.escape(o.veiculos ? o.veiculos.placa : '—')}</td>
             <td>${U.statusBadge(o.status)}</td>
-            <td class="whitespace-nowrap text-right">${U.number(o.km_total, 1)}</td>
+            <td class="whitespace-nowrap text-right">${U.number(Number(o.km_total_rotas) > 0 ? o.km_total_rotas : o.km_total, 1)}</td>
             <td class="whitespace-nowrap text-right">${U.currency(t.cliente)}</td>
             <td class="whitespace-nowrap text-right">${U.currency(t.repasse)}</td>
             <td class="whitespace-nowrap text-right">${U.currency(t.gastos)}</td>
@@ -110,8 +146,8 @@
       <div class="table-wrap">
         <table class="data-table">
           <thead><tr>
-            <th>OS</th><th>Data</th><th>Cliente</th><th>Motorista</th><th class="hidden lg:table-cell">Veículo</th>
-            <th>Status</th><th class="text-right">KM</th><th class="text-right">Cliente</th>
+            <th>OS</th><th>Data</th><th>Solicitante</th><th>Motorista</th><th class="hidden lg:table-cell">Veículo</th>
+            <th>Status</th><th class="text-right">KM</th><th class="text-right">Valor cliente</th>
             <th class="text-right">Repasse</th><th class="text-right">Gastos</th><th class="text-right">Lucro</th>
           </tr></thead>
           <tbody>${rows}</tbody>
@@ -144,8 +180,9 @@
         OS: o.id,
         Data: U.dateTime(o.data_hora),
         Status: o.status,
-        Cliente: o.clientes ? o.clientes.razao_social_nome : '',
-        'CNPJ/CPF': o.clientes ? o.clientes.cnpj_cpf : '',
+        Solicitante: solicitanteLabel(o),
+        'Tipo de solicitante': o.solicitante_tipo === 'empresa' ? 'Empresa' : o.solicitante_tipo === 'cliente' ? 'Cliente' : '—',
+        'CNPJ/CPF': solicitanteDoc(o),
         Motorista: o.motoristas ? o.motoristas.nome : '',
         'Tipo motorista': o.motoristas ? o.motoristas.tipo : '',
         'Chave PIX': o.motoristas ? o.motoristas.chave_pix || '' : '',
@@ -156,7 +193,8 @@
         'Passageiro/Carga': o.passageiro_carga || '',
         'KM inicial': Number(o.km_inicial || 0),
         'KM final': Number(o.km_final || 0),
-        'KM total': Number(o.km_total || 0),
+        'KM odômetro': Number(o.km_total || 0),
+        'KM total (rotas)': Number(o.km_total_rotas || 0),
         'Valor cliente': t.cliente,
         'Repasse': t.repasse,
         'Gastos': t.gastos,
@@ -214,11 +252,11 @@
         return `<tr>
           <td>#${o.id}</td>
           <td>${U.date(o.data_hora)}</td>
-          <td>${U.escape(o.clientes ? o.clientes.razao_social_nome : '—')}</td>
+          <td>${U.escape(solicitanteLabel(o))}</td>
           <td>${U.escape(o.motoristas ? o.motoristas.nome : '—')}</td>
           <td>${U.escape(o.veiculos ? o.veiculos.placa : '—')}</td>
           <td>${U.escape(o.status)}</td>
-          <td style="text-align:right">${U.number(o.km_total, 1)}</td>
+          <td style="text-align:right">${U.number(Number(o.km_total_rotas) > 0 ? o.km_total_rotas : o.km_total, 1)}</td>
           <td style="text-align:right">${U.currency(t.cliente)}</td>
           <td style="text-align:right">${U.currency(t.repasse)}</td>
           <td style="text-align:right">${U.currency(t.gastos)}</td>
@@ -260,8 +298,8 @@
         <table>
           <thead>
             <tr>
-              <th>OS</th><th>Data</th><th>Cliente</th><th>Motorista</th><th>Veículo</th><th>Status</th>
-              <th style="text-align:right">KM</th><th style="text-align:right">Cliente</th>
+              <th>OS</th><th>Data</th><th>Solicitante</th><th>Motorista</th><th>Veículo</th><th>Status</th>
+              <th style="text-align:right">KM</th><th style="text-align:right">Valor cliente</th>
               <th style="text-align:right">Repasse</th><th style="text-align:right">Gastos</th><th style="text-align:right">Lucro</th>
             </tr>
           </thead>
@@ -309,11 +347,12 @@
   }
 
   async function loadLookups() {
-    const [clientes, motoristas] = await Promise.all([
+    const [clientes, empresas, motoristas] = await Promise.all([
       sb.from('clientes').select('id, razao_social_nome').order('razao_social_nome'),
+      sb.from('empresas').select('id, razao_social_nome').order('razao_social_nome'),
       sb.from('motoristas').select('id, nome').order('nome')
     ]);
-    lookups = { clientes: clientes.data || [], motoristas: motoristas.data || [] };
+    lookups = { clientes: clientes.data || [], empresas: empresas.data || [], motoristas: motoristas.data || [] };
   }
 
   function options(items, labelFn) {
@@ -362,10 +401,9 @@
               </select>
             </div>
             <div>
-              <label class="label" for="rel-cliente">Cliente</label>
+              <label class="label" for="rel-cliente">Solicitante</label>
               <select id="rel-cliente" class="input">
-                <option value="">Todos</option>
-                ${options(lookups.clientes, (c) => c.razao_social_nome)}
+                ${solicitanteOptions()}
               </select>
             </div>
             <div>

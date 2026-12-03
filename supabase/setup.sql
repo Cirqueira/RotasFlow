@@ -10,6 +10,12 @@
 ALTER TABLE public.veiculos
   ADD COLUMN IF NOT EXISTS ativo BOOLEAN DEFAULT TRUE;
 
+-- 1.0) Placa opcional no cadastro de veículos
+ALTER TABLE public.veiculos
+  ALTER COLUMN placa DROP NOT NULL;
+
+UPDATE public.veiculos SET placa = NULL WHERE btrim(placa) = '';
+
 -- 1.1) Gastos podem existir sem vínculo com uma ordem de serviço
 --      (ex.: combustível e pedágio avulsos).
 ALTER TABLE public.gastos_servico
@@ -30,6 +36,113 @@ ALTER TABLE public.gastos_servico
 ALTER TABLE public.perfis_usuarios
   ADD COLUMN IF NOT EXISTS avatar VARCHAR(50);
 
+CREATE TABLE IF NOT EXISTS public.empresas (
+  id SERIAL PRIMARY KEY,
+  tipo VARCHAR(5) DEFAULT 'PJ' CHECK (tipo IN ('PF', 'PJ')),
+  razao_social_nome VARCHAR(150) NOT NULL,
+  cnpj_cpf VARCHAR(20),
+  cep VARCHAR(9),
+  inscricao_estadual VARCHAR(30),
+  endereco TEXT,
+  contato_whatsapp VARCHAR(20),
+  latitude DOUBLE PRECISION,
+  longitude DOUBLE PRECISION,
+  ativo BOOLEAN NOT NULL DEFAULT TRUE,
+  criado_em TIMESTAMPTZ DEFAULT NOW()
+);
+
+ALTER TABLE public.empresas
+  ADD COLUMN IF NOT EXISTS cep VARCHAR(9),
+  ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION,
+  ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION,
+  ADD COLUMN IF NOT EXISTS ativo BOOLEAN NOT NULL DEFAULT TRUE;
+
+ALTER TABLE public.clientes
+  ADD COLUMN IF NOT EXISTS empresa_id INTEGER REFERENCES public.empresas(id) ON DELETE SET NULL,
+  ADD COLUMN IF NOT EXISTS cep VARCHAR(9),
+  ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION,
+  ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION,
+  ADD COLUMN IF NOT EXISTS ativo BOOLEAN NOT NULL DEFAULT TRUE;
+
+ALTER TABLE public.clientes
+  ALTER COLUMN cnpj_cpf DROP NOT NULL,
+  ALTER COLUMN endereco DROP NOT NULL,
+  ALTER COLUMN contato_whatsapp DROP NOT NULL;
+
+UPDATE public.clientes SET cnpj_cpf = NULL WHERE btrim(cnpj_cpf) = '';
+UPDATE public.clientes SET endereco = NULL WHERE btrim(endereco) = '';
+UPDATE public.clientes SET contato_whatsapp = NULL WHERE btrim(contato_whatsapp) = '';
+
+ALTER TABLE public.motoristas
+  ADD COLUMN IF NOT EXISTS cep VARCHAR(9),
+  ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION,
+  ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION,
+  ADD COLUMN IF NOT EXISTS ativo BOOLEAN NOT NULL DEFAULT TRUE;
+
+ALTER TABLE public.motoristas
+  ALTER COLUMN cpf DROP NOT NULL;
+
+UPDATE public.motoristas SET cpf = NULL WHERE btrim(cpf) = '';
+
+ALTER TABLE public.ordens_servico
+  ADD COLUMN IF NOT EXISTS solicitante_tipo VARCHAR(10),
+  ADD COLUMN IF NOT EXISTS solicitante_id INTEGER,
+  ADD COLUMN IF NOT EXISTS solicitante_empresa_id INTEGER,
+  ADD COLUMN IF NOT EXISTS km_total_rotas NUMERIC(12,2) NOT NULL DEFAULT 0;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'ordens_servico_solicitante_empresa_fkey'
+      AND conrelid = 'public.ordens_servico'::regclass
+  ) THEN
+    ALTER TABLE public.ordens_servico
+      ADD CONSTRAINT ordens_servico_solicitante_empresa_fkey
+      FOREIGN KEY (solicitante_empresa_id) REFERENCES public.empresas(id) ON DELETE SET NULL;
+  END IF;
+END $$;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'ordens_servico_solicitante_tipo_check'
+      AND conrelid = 'public.ordens_servico'::regclass
+  ) THEN
+    ALTER TABLE public.ordens_servico
+      ADD CONSTRAINT ordens_servico_solicitante_tipo_check
+      CHECK (solicitante_tipo IN ('cliente', 'empresa'));
+  END IF;
+END $$;
+
+UPDATE public.ordens_servico
+   SET solicitante_tipo = 'cliente',
+       solicitante_id = cliente_id
+ WHERE solicitante_id IS NULL
+   AND cliente_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS public.ordem_servico_rotas (
+  id BIGSERIAL PRIMARY KEY,
+  ordem_servico_id INTEGER NOT NULL REFERENCES public.ordens_servico(id) ON DELETE CASCADE,
+  sequencia INTEGER NOT NULL DEFAULT 1,
+  cliente_id INTEGER REFERENCES public.clientes(id) ON DELETE SET NULL,
+  empresa_id INTEGER REFERENCES public.empresas(id) ON DELETE SET NULL,
+  motivo TEXT,
+  origem TEXT NOT NULL,
+  destino TEXT NOT NULL,
+  km NUMERIC(12,2),
+  origem_lat DOUBLE PRECISION,
+  origem_lng DOUBLE PRECISION,
+  destino_lat DOUBLE PRECISION,
+  destino_lng DOUBLE PRECISION,
+  criado_em TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_os_rotas_os ON public.ordem_servico_rotas (ordem_servico_id, sequencia);
+
+ALTER TABLE public.ordem_servico_rotas ENABLE ROW LEVEL SECURITY;
+
 -- 2) Índices de desempenho
 CREATE INDEX IF NOT EXISTS idx_os_data_hora       ON public.ordens_servico (data_hora DESC);
 CREATE INDEX IF NOT EXISTS idx_os_motorista       ON public.ordens_servico (motorista_id);
@@ -40,6 +153,8 @@ CREATE INDEX IF NOT EXISTS idx_gastos_os          ON public.gastos_servico (orde
 CREATE INDEX IF NOT EXISTS idx_gastos_data        ON public.gastos_servico (data_gasto DESC);
 CREATE INDEX IF NOT EXISTS idx_comprovantes_gasto ON public.comprovantes_gasto (gasto_servico_id);
 CREATE INDEX IF NOT EXISTS idx_motoristas_email   ON public.motoristas (lower(email));
+CREATE INDEX IF NOT EXISTS idx_empresas_nome      ON public.empresas (lower(razao_social_nome));
+CREATE INDEX IF NOT EXISTS idx_clientes_empresa   ON public.clientes (empresa_id);
 
 -- =====================================================================
 -- 3) Funções auxiliares de autorização
@@ -161,6 +276,10 @@ BEGIN
   END IF;
 
   IF NEW.cliente_id        IS DISTINCT FROM OLD.cliente_id
+     OR NEW.solicitante_tipo IS DISTINCT FROM OLD.solicitante_tipo
+     OR NEW.solicitante_id  IS DISTINCT FROM OLD.solicitante_id
+     OR NEW.solicitante_empresa_id IS DISTINCT FROM OLD.solicitante_empresa_id
+     OR NEW.km_total_rotas  IS DISTINCT FROM OLD.km_total_rotas
      OR NEW.motorista_id   IS DISTINCT FROM OLD.motorista_id
      OR NEW.veiculo_id     IS DISTINCT FROM OLD.veiculo_id
      OR NEW.tipo_servico_id IS DISTINCT FROM OLD.tipo_servico_id
@@ -191,6 +310,7 @@ ALTER TABLE public.clientes              ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.motoristas            ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.veiculos              ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.tipos_servico         ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.empresas              ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.ordens_servico        ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.anexos_ordem_servico  ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.gastos_servico        ENABLE ROW LEVEL SECURITY;
@@ -258,6 +378,12 @@ DROP POLICY IF EXISTS tipos_write ON public.tipos_servico;
 CREATE POLICY tipos_write ON public.tipos_servico FOR ALL TO authenticated
   USING (public.is_staff()) WITH CHECK (public.is_staff());
 
+DROP POLICY IF EXISTS empresas_select ON public.empresas;
+CREATE POLICY empresas_select ON public.empresas FOR SELECT TO authenticated USING (TRUE);
+DROP POLICY IF EXISTS empresas_write ON public.empresas;
+CREATE POLICY empresas_write ON public.empresas FOR ALL TO authenticated
+  USING (public.is_staff()) WITH CHECK (public.is_staff());
+
 -- ---------- ordens_servico ----------
 DROP POLICY IF EXISTS os_select ON public.ordens_servico;
 CREATE POLICY os_select ON public.ordens_servico
@@ -279,6 +405,16 @@ DROP POLICY IF EXISTS os_delete ON public.ordens_servico;
 CREATE POLICY os_delete ON public.ordens_servico
   FOR DELETE TO authenticated
   USING (public.is_staff());
+
+DROP POLICY IF EXISTS os_rotas_select ON public.ordem_servico_rotas;
+CREATE POLICY os_rotas_select ON public.ordem_servico_rotas
+  FOR SELECT TO authenticated
+  USING (public.is_staff() OR public.owns_os(ordem_servico_id));
+
+DROP POLICY IF EXISTS os_rotas_write ON public.ordem_servico_rotas;
+CREATE POLICY os_rotas_write ON public.ordem_servico_rotas
+  FOR ALL TO authenticated
+  USING (public.is_staff()) WITH CHECK (public.is_staff());
 
 -- ---------- anexos_ordem_servico ----------
 DROP POLICY IF EXISTS anexos_select ON public.anexos_ordem_servico;
@@ -371,3 +507,5 @@ CREATE POLICY rotasflow_files_delete ON storage.objects
 --       SET nivel_acesso = 'admin', ativo = TRUE
 --     WHERE email = 'seu-email@empresa.com';
 -- =====================================================================
+
+NOTIFY pgrst, 'reload schema';

@@ -2,6 +2,15 @@
 (function () {
   const U = RF.utils;
 
+  function solicitanteLabel(o) {
+    if (o.solicitante_tipo === 'empresa' && o.empresas) return o.empresas.razao_social_nome;
+    if (o.solicitante_tipo === 'cliente') {
+      if (o.clientes && (!o.solicitante_id || Number(o.clientes.id) === Number(o.solicitante_id))) return o.clientes.razao_social_nome;
+      return '—';
+    }
+    return o.clientes ? o.clientes.razao_social_nome : (o.empresas ? o.empresas.razao_social_nome : '—');
+  }
+
   function statCard(opts) {
     return `
       <div class="card p-4">
@@ -34,8 +43,9 @@
     const isMotorista = RF.auth.isMotorista();
 
     const select = `
-      id, status, data_hora, origem, destino, km_total, valor_cliente, valor_repasse,
-      clientes (razao_social_nome),
+      id, status, data_hora, origem, destino, km_total, km_total_rotas, solicitante_tipo, solicitante_id, valor_cliente, valor_repasse,
+      clientes (id, razao_social_nome),
+      empresas (id, razao_social_nome),
       motoristas (nome),
       veiculos (placa),
       gastos_servico (valor)`;
@@ -76,7 +86,7 @@
     const emAndamento = month.filter((o) => o.status === 'Em Andamento').length;
     const concluidas = month.filter((o) => o.status === 'Concluída').length;
     const solicitadas = month.filter((o) => o.status === 'Solicitada').length;
-    const km = U.sum(month, (o) => o.km_total);
+    const km = U.sum(month, (o) => (Number(o.km_total_rotas) > 0 ? o.km_total_rotas : o.km_total));
     const gastos = U.sum(month, (o) => U.sum(o.gastos_servico, (g) => g.valor));
     const faturamento = U.sum(month, (o) => o.valor_cliente);
     const repasses = U.sum(month, (o) => o.valor_repasse);
@@ -123,7 +133,7 @@
         <tr>
           <td class="whitespace-nowrap font-semibold text-slate-700">#${o.id}</td>
           <td class="whitespace-nowrap">${U.dateTime(o.data_hora)}</td>
-          <td class="max-w-[180px] truncate">${U.escape(o.clientes ? o.clientes.razao_social_nome : '—')}</td>
+          <td class="max-w-[180px] truncate">${U.escape(solicitanteLabel(o))}</td>
           <td class="max-w-[220px]">
             <span class="block truncate">${U.escape(o.origem)}</span>
             <span class="block truncate text-xs text-slate-400">→ ${U.escape(o.destino)}</span>
@@ -171,7 +181,7 @@
           ${recentRows ? `
             <div class="table-wrap">
               <table class="data-table">
-                <thead><tr><th>OS</th><th>Data</th><th>Cliente</th><th>Rota</th><th>Motorista</th><th>Status</th>${canSeeFinance ? '<th>Valor</th>' : ''}<th></th></tr></thead>
+                <thead><tr><th>OS</th><th>Data</th><th>Solicitante</th><th>Rota</th><th>Motorista</th><th>Status</th>${canSeeFinance ? '<th>Valor</th>' : ''}<th></th></tr></thead>
                 <tbody>${recentRows}</tbody>
               </table>
             </div>` : RF.ui.empty({ title: 'Nenhuma ordem de serviço', message: 'As ordens criadas aparecerão aqui.', action: isMotorista ? '' : '<button type="button" class="btn-primary" data-new-os>Nova OS</button>' })}

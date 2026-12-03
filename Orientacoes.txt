@@ -1,0 +1,4 @@
+Acessar o diretorio: C:\Projetos\RotasFlow\dist
+Executar CMD
+Executar o comando: python -m http.server 8080
+(Cria um servidor Http local, para testar a pagina antes de publicar as alteracoes).

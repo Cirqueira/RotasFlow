@@ -657,6 +657,18 @@ textarea::placeholder {
   text-transform: none;
 }
 
+.leaflet-container {
+  font-family: Inter, ui-sans-serif, system-ui, sans-serif;
+  z-index: 0;
+}
+.leaflet-container input,
+.leaflet-container textarea {
+  text-transform: none;
+}
+.leaflet-control-attribution {
+  font-size: 10px;
+}
+
 @media print {
   body * { visibility: hidden; }
   .pdf-sheet, .pdf-sheet * { visibility: visible; }

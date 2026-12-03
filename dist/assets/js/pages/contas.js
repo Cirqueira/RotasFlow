@@ -12,10 +12,21 @@
     id, categoria, valor, observacao, data_gasto, criado_em, ordem_servico_id,
     comprovantes_gasto (id, url_arquivo, nome_arquivo),
     ordens_servico (
-      id, data_hora, status, motorista_id, valor_cliente, valor_repasse,
-      clientes (razao_social_nome),
+      id, data_hora, status, motorista_id, cliente_id, solicitante_tipo, solicitante_id, valor_cliente, valor_repasse,
+      clientes (id, razao_social_nome),
+      empresas (id, razao_social_nome),
       motoristas (nome)
     )`;
+
+  function solicitanteLabel(os) {
+    if (!os) return '—';
+    if (os.solicitante_tipo === 'empresa' && os.empresas) return os.empresas.razao_social_nome;
+    if (os.solicitante_tipo === 'cliente') {
+      if (os.clientes && (!os.solicitante_id || Number(os.clientes.id) === Number(os.solicitante_id))) return os.clientes.razao_social_nome;
+      return '—';
+    }
+    return os.clientes ? os.clientes.razao_social_nome : (os.empresas ? os.empresas.razao_social_nome : '—');
+  }
 
   async function removeStorageFile(url) {
     try {
@@ -53,7 +64,7 @@
         g.categoria,
         g.observacao,
         String(os.id || ''),
-        os.clientes ? os.clientes.razao_social_nome : '',
+        solicitanteLabel(os) === '—' ? '' : solicitanteLabel(os),
         os.motoristas ? os.motoristas.nome : ''
       ]
         .filter(Boolean)
@@ -131,7 +142,7 @@
         const osCell = os.id
           ? `<button type="button" class="text-left" data-open-os="${os.id}">
                <span class="block font-bold text-slate-700">OS #${os.id}</span>
-               <span class="block max-w-[170px] truncate text-xs text-slate-500">${U.escape(os.clientes ? os.clientes.razao_social_nome : '—')}</span>
+                <span class="block max-w-[170px] truncate text-xs text-slate-500">${U.escape(solicitanteLabel(os))}</span>
              </button>`
           : `<span class="block font-bold text-slate-500">Sem OS</span>
              <span class="block max-w-[170px] truncate text-xs text-slate-400">Gasto avulso</span>`;
@@ -216,7 +227,7 @@
             ${RF.ui.infoRow('Categoria', U.escape(gasto.categoria))}
             ${RF.ui.infoRow('Lançado em', U.dateTime(gasto.criado_em))}
             ${RF.ui.infoRow('Ordem de serviço', os.id ? `OS #${os.id}` : 'Gasto avulso')}
-            ${RF.ui.infoRow('Cliente', U.escape(os.clientes ? os.clientes.razao_social_nome : '—'))}
+            ${RF.ui.infoRow('Solicitante', U.escape(solicitanteLabel(os)))}
             ${RF.ui.infoRow('Motorista', U.escape(os.motoristas ? os.motoristas.nome : '—'))}
             <div class="sm:col-span-2">
               <dt class="text-[11px] font-semibold uppercase tracking-wide text-slate-400">Observação</dt>
@@ -361,7 +372,7 @@
           <div class="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2 lg:grid-cols-5">
             <div class="relative lg:col-span-2">
               <svg class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="m21 21-5.197-5.197m0 0A7.5 7.5 0 1 0 5.196 5.196a7.5 7.5 0 0 0 10.607 10.607Z"/></svg>
-              <input id="contas-search" class="input pl-9" placeholder="Buscar por OS, cliente, motorista ou descrição" />
+              <input id="contas-search" class="input pl-9" placeholder="Buscar por OS, solicitante, motorista ou descrição" />
             </div>
             <select id="contas-categoria" class="input">
               <option value="">Todas as categorias</option>
@@ -380,7 +391,7 @@
           <div class="table-wrap">
             <table class="data-table">
               <thead><tr>
-                <th>Data</th><th>OS / Cliente</th><th>Motorista</th><th>Categoria</th>
+                <th>Data</th><th>OS / Solicitante</th><th>Motorista</th><th>Categoria</th>
                 <th>Observação</th><th class="text-right">Valor</th><th>Comprovantes</th><th></th>
               </tr></thead>
               <tbody id="contas-tbody"></tbody>

@@ -2,25 +2,28 @@
 (function () {
   const U = RF.utils;
   const sb = RF.supabase;
+  const geo = RF.geo;
   const BUCKET = RF.config.BUCKET_NAME;
   const CATEGORIAS = ['Combustível', 'Refeição', 'Pedágio', 'Estacionamento', 'Outros'];
   const STATUS_OPTIONS = ['Solicitada', 'Em Andamento', 'Concluída', 'Cancelada'];
 
   const SELECT = `
-    id, cliente_id, motorista_id, veiculo_id, tipo_servico_id, status, data_hora,
+    id, cliente_id, solicitante_tipo, solicitante_id, km_total_rotas, motorista_id, veiculo_id, tipo_servico_id, status, data_hora,
     origem, destino, passageiro_carga, observacoes,
     km_inicial, km_final, km_total, data_inicio, data_fim,
     valor_cliente, valor_repasse, criado_em,
-    clientes (id, razao_social_nome, cnpj_cpf, contato_whatsapp),
-    motoristas (id, nome, email, chave_pix, tipo),
+    clientes (id, razao_social_nome, cnpj_cpf, contato_whatsapp, empresa_id, endereco, cep, latitude, longitude),
+    empresas (id, razao_social_nome, cnpj_cpf, contato_whatsapp, endereco, cep, latitude, longitude),
+    motoristas (id, nome, email, chave_pix, tipo, endereco, cep, latitude, longitude),
     veiculos (id, placa, modelo, marca),
     tipos_servico (id, nome),
+    ordem_servico_rotas (id, sequencia, origem, destino, km),
     anexos_ordem_servico (id, url_arquivo, nome_arquivo, enviado_em),
     gastos_servico (id, categoria, valor, observacao, data_gasto, criado_em, comprovantes_gasto (id, url_arquivo, nome_arquivo))`;
 
   let filters = { search: '', status: '', motorista: '', cliente: '', start: '', end: '' };
   let cache = [];
-  let lookups = { clientes: [], motoristas: [], veiculos: [], tipos: [] };
+  let lookups = { clientes: [], empresas: [], motoristas: [], veiculos: [], tipos: [] };
   let containerRef = null;
 
   function financeTotals(order) {
@@ -28,6 +31,14 @@
     const cliente = Number(order.valor_cliente || 0);
     const repasse = Number(order.valor_repasse || 0);
     return { gastos, cliente, repasse, lucro: cliente - (repasse + gastos) };
+  }
+
+  function totalRouteKm(order) {
+    if (order.km_total_rotas !== undefined && order.km_total_rotas !== null && order.km_total_rotas !== '') {
+      return Number(order.km_total_rotas);
+    }
+    const rotas = order.ordem_servico_rotas || [];
+    return rotas.length ? U.sum(rotas, (r) => r.km) : null;
   }
 
   function optionList(items, selected, labelFn, valueFn = (i) => i.id) {
@@ -39,15 +50,135 @@
       .join('');
   }
 
+  function prefixedEntityOptions(items, selected, prefix) {
+    return (items || [])
+      .map((i) => {
+        const value = prefix + ':' + i.id;
+        const inactive = i.ativo === false ? ' (Inativo)' : '';
+        return `<option value="${value}" ${String(selected) === value ? 'selected' : ''}>${U.escape(i.razao_social_nome + inactive)}</option>`;
+      })
+      .join('');
+  }
+
+  function solicitanteOptions(selected, emptyLabel = 'Selecione o solicitante') {
+    return `<option value="">${U.escape(emptyLabel)}</option>` +
+      `<optgroup label="Empresas">${prefixedEntityOptions(lookups.empresas, selected, 'empresa')}</optgroup>` +
+      `<optgroup label="Clientes">${prefixedEntityOptions(lookups.clientes, selected, 'cliente')}</optgroup>`;
+  }
+
+  function entitySelectOptions(items, selected, prefix) {
+    return `<option value="">Nenhum</option>` + prefixedEntityOptions(items, selected, prefix);
+  }
+
+  function routeSourceOptions(selected) {
+    const opt = (prefix, id, label) => {
+      const value = prefix + ':' + id;
+      return `<option value="${value}" ${String(selected) === value ? 'selected' : ''}>${U.escape(label)}</option>`;
+    };
+    return '<option value="livre">Endereço livre</option>' +
+      `<optgroup label="Motoristas">${(lookups.motoristas || []).map((m) => opt('motorista', m.id, m.nome + (m.ativo === false ? ' (Inativo)' : ''))).join('')}</optgroup>` +
+      `<optgroup label="Clientes">${(lookups.clientes || []).map((c) => opt('cliente', c.id, c.razao_social_nome + (c.ativo === false ? ' (Inativo)' : ''))).join('')}</optgroup>` +
+      `<optgroup label="Empresas">${(lookups.empresas || []).map((e) => opt('empresa', e.id, e.razao_social_nome + (e.ativo === false ? ' (Inativo)' : ''))).join('')}</optgroup>`;
+  }
+
+  function sourceValueFromText(text) {
+    const value = String(text || '').trim().toLowerCase();
+    if (!value) return 'livre';
+    const groups = [
+      ['motorista', lookups.motoristas || [], (i) => i.nome],
+      ['cliente', lookups.clientes || [], (i) => i.razao_social_nome],
+      ['empresa', lookups.empresas || [], (i) => i.razao_social_nome]
+    ];
+    for (const [prefix, list, nameFn] of groups) {
+      const found = list.find((i) => {
+        const endereco = String(i.endereco || '').trim().toLowerCase();
+        const nome = String(nameFn(i) || '').trim().toLowerCase();
+        return value === endereco || value === nome;
+      });
+      if (found) return prefix + ':' + found.id;
+    }
+    return 'livre';
+  }
+
+  function routeEndpointLabel(sourceValue, text) {
+    const [prefix, idRaw] = String(sourceValue || '').split(':');
+    const id = Number(idRaw);
+    if (idRaw !== '' && Number.isFinite(id)) {
+      const lists = { motorista: lookups.motoristas, cliente: lookups.clientes, empresa: lookups.empresas };
+      const entity = (lists[prefix] || []).find((i) => Number(i.id) === id);
+      if (entity) return prefix === 'motorista' ? (entity.nome || '—') : (entity.razao_social_nome || '—');
+    }
+    return String(text || '').trim() || '—';
+  }
+
+  function routeDisplayLabel(route, index) {
+    const origem = routeEndpointLabel(
+      route.origem_source || sourceValueFromText(route.origem),
+      route.origem
+    );
+    const destino = routeEndpointLabel(
+      route.destino_source || sourceValueFromText(route.destino),
+      route.destino
+    );
+    return `ROTA ${Number(route.sequencia || index + 1)} → ${origem} → ${destino}`;
+  }
+
+  function entityLabel(entity) {
+    return entity ? entity.razao_social_nome : '—';
+  }
+
+  function veiculoLabel(veiculo) {
+    if (!veiculo) return '—';
+    return [veiculo.marca, veiculo.modelo].filter(Boolean).join(' ') || '—';
+  }
+
+  function solicitanteTipo(order) {
+    if (order.solicitante_tipo === 'empresa' || order.solicitante_tipo === 'cliente') return order.solicitante_tipo;
+    return order.cliente_id ? 'cliente' : null;
+  }
+
+  function solicitanteEntity(order) {
+    const tipo = solicitanteTipo(order);
+    if (tipo === 'empresa') return order.empresas || null;
+    if (tipo === 'cliente') {
+      if (order.solicitante_id && order.cliente_id && Number(order.solicitante_id) !== Number(order.cliente_id)) {
+        return (lookups.clientes || []).find((c) => Number(c.id) === Number(order.solicitante_id)) || null;
+      }
+      return order.clientes || null;
+    }
+    return null;
+  }
+
+  function solicitanteLabel(order) {
+    return entityLabel(solicitanteEntity(order));
+  }
+
+  function routeEntityLabel(id, list) {
+    const item = (list || []).find((i) => Number(i.id) === Number(id));
+    return item ? item.razao_social_nome : '—';
+  }
+
+  async function loadRotas(osId) {
+    const { data, error } = await sb
+      .from('ordem_servico_rotas')
+      .select('*')
+      .eq('ordem_servico_id', osId)
+      .order('sequencia', { ascending: true });
+    if (error) throw error;
+    return (data || []).map((r, i) => ({ ...r, sequencia: i + 1 }));
+  }
+
   async function loadLookups() {
-    const [clientes, motoristas, veiculos, tipos] = await Promise.all([
-      sb.from('clientes').select('id, razao_social_nome, cnpj_cpf').order('razao_social_nome'),
-      sb.from('motoristas').select('id, nome, email, tipo').order('nome'),
+    const [clientes, empresas, motoristas, veiculos, tipos] = await Promise.all([
+      sb.from('clientes').select('id, razao_social_nome, cnpj_cpf, empresa_id, endereco, cep, latitude, longitude, ativo').order('razao_social_nome'),
+      sb.from('empresas').select('id, razao_social_nome, cnpj_cpf, endereco, cep, latitude, longitude, ativo').order('razao_social_nome'),
+      sb.from('motoristas').select('id, nome, email, tipo, endereco, cep, latitude, longitude, ativo').order('nome'),
       sb.from('veiculos').select('id, marca, modelo, placa').order('placa'),
       sb.from('tipos_servico').select('id, nome').order('nome')
     ]);
     lookups = {
       clientes: clientes.data || [],
+      empresas: empresas.data || [],
       motoristas: motoristas.data || [],
       veiculos: veiculos.data || [],
       tipos: tipos.data || []
@@ -66,7 +197,17 @@
     }
 
     if (filters.status) query = query.eq('status', filters.status);
-    if (filters.cliente) query = query.eq('cliente_id', Number(filters.cliente));
+    if (filters.cliente) {
+      const [tipo, idRaw] = String(filters.cliente).split(':');
+      const id = Number(idRaw);
+      if ((tipo === 'cliente' || tipo === 'empresa') && Number.isFinite(id)) {
+        if (tipo === 'empresa') {
+          query = query.eq('solicitante_tipo', 'empresa').eq('solicitante_id', id);
+        } else {
+          query = query.or(`and(solicitante_tipo.eq.cliente,solicitante_id.eq.${id}),and(solicitante_tipo.is.null,cliente_id.eq.${id})`);
+        }
+      }
+    }
     if (filters.start) query = query.gte('data_hora', U.startOfDayISO(filters.start));
     if (filters.end) query = query.lte('data_hora', U.endOfDayISO(filters.end));
 
@@ -81,11 +222,10 @@
   }
 
   function rowsHtml(data) {
-    const canSeeFinance = RF.auth.canSeeFinance();
     const canManage = RF.auth.canManage();
 
     if (!data.length) {
-      return `<tr><td colspan="${canSeeFinance ? 9 : 8}">${RF.ui.empty({
+      return `<tr><td colspan="9">${RF.ui.empty({
         title: 'Nenhuma ordem de serviço encontrada',
         message: 'Ajuste os filtros ou crie uma nova ordem de serviço.',
         action: canManage ? '<button type="button" class="btn-primary" data-new>Nova OS</button>' : ''
@@ -93,20 +233,21 @@
     }
 
     return data
-      .map(
-        (o) => `
+      .map((o) => {
+        const totalKm = totalRouteKm(o);
+        return `
         <tr>
           <td class="whitespace-nowrap font-bold text-slate-700">#${o.id}</td>
           <td class="whitespace-nowrap">${U.dateTime(o.data_hora)}</td>
-          <td class="max-w-[170px] truncate">${U.escape(o.clientes ? o.clientes.razao_social_nome : '—')}</td>
+          <td class="max-w-[170px] truncate">${U.escape(solicitanteLabel(o))}</td>
           <td class="max-w-[230px]">
-            <span class="block truncate font-medium text-slate-700">${U.escape(o.origem)}</span>
-            <span class="block truncate text-xs text-slate-400">→ ${U.escape(o.destino)}</span>
+            <span class="block truncate font-medium text-slate-700">${(o.ordem_servico_rotas || []).length ? `${(o.ordem_servico_rotas || []).length} rota(s)` : U.escape(o.origem)}</span>
+            <span class="block truncate text-xs text-slate-400">${(o.ordem_servico_rotas || []).length ? U.escape(`${(o.ordem_servico_rotas || []).map((r) => r.origem).join(' → ')} → ${(o.ordem_servico_rotas || []).slice(-1)[0].destino}`) : `→ ${U.escape(o.destino)}`}</span>
           </td>
           <td class="max-w-[130px] truncate">${U.escape(o.motoristas ? o.motoristas.nome : 'A definir')}</td>
-          <td class="hidden whitespace-nowrap font-mono text-xs text-slate-600 lg:table-cell">${U.escape(o.veiculos ? o.veiculos.placa : '—')}</td>
+          <td class="hidden whitespace-nowrap text-xs text-slate-600 lg:table-cell">${U.escape(veiculoLabel(o.veiculos))}</td>
           <td>${U.statusBadge(o.status)}</td>
-          ${canSeeFinance ? `<td class="whitespace-nowrap font-semibold text-slate-800">${U.currency(o.valor_cliente)}</td>` : ''}
+          <td class="whitespace-nowrap font-semibold text-slate-800">${totalKm === null ? '—' : `${U.number(totalKm, 2)} km`}</td>
           <td class="text-right">
             <div class="flex justify-end gap-1">
               <button type="button" class="btn-icon" data-detail="${o.id}" title="Detalhes">
@@ -120,18 +261,18 @@
               </button>` : ''}
             </div>
           </td>
-        </tr>`
-      )
+        </tr>`;
+      })
       .join('');
   }
 
   async function load() {
     const tbody = document.getElementById('ordens-tbody');
     if (!tbody) return;
-    tbody.innerHTML = `<tr><td colspan="${RF.auth.canSeeFinance() ? 9 : 8}"><div class="space-y-2 p-2">${'<div class="skeleton h-8"></div>'.repeat(5)}</div></td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="9"><div class="space-y-2 p-2">${'<div class="skeleton h-8"></div>'.repeat(5)}</div></td></tr>`;
 
     if (RF.auth.isMotorista() && !RF.app.getMotoristaId()) {
-      tbody.innerHTML = `<tr><td colspan="8" class="px-4 py-8 text-center text-sm text-amber-700">Seu usuário ainda não está vinculado a um cadastro de motorista. Fale com o administrador.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="9" class="px-4 py-8 text-center text-sm text-amber-700">Seu usuário ainda não está vinculado a um cadastro de motorista. Fale com o administrador.</td></tr>`;
       return;
     }
 
@@ -140,7 +281,7 @@
 
     const { data, error } = await query;
     if (error) {
-      tbody.innerHTML = `<tr><td colspan="${RF.auth.canSeeFinance() ? 9 : 8}" class="px-4 py-8 text-center text-sm text-rose-600">${U.escape(U.errorMessage(error))}</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="9" class="px-4 py-8 text-center text-sm text-rose-600">${U.escape(U.errorMessage(error))}</td></tr>`;
       return;
     }
 
@@ -219,7 +360,7 @@
   }
 
   /* ============ Formulário de OS ============ */
-  function openForm(row) {
+  async function openForm(row) {
     if (RF.auth.isMotorista()) {
       if (row) return openExecution(row);
       RF.ui.toast('Somente administradores ou operadores podem criar ordens de serviço.', 'warning');
@@ -241,6 +382,20 @@
       valor_repasse: 0
     };
 
+    let routes = [];
+    let deletedRouteIds = [];
+    if (isEdit) {
+      try {
+        routes = row.rotas ? row.rotas.map((r, i) => ({ ...r, sequencia: i + 1 })) : await loadRotas(o.id);
+      } catch (err) {
+        RF.ui.toast(U.errorMessage(err), 'warning');
+      }
+    }
+
+    const initialSolicitante = o.solicitante_tipo && o.solicitante_id
+      ? `${o.solicitante_tipo}:${o.solicitante_id}`
+      : (o.cliente_id ? `cliente:${o.cliente_id}` : '');
+
     RF.ui.openModal({
       title: isEdit ? `Editar OS #${o.id}` : 'Nova ordem de serviço',
       subtitle: isEdit ? 'Atualize os dados da ordem' : 'Preencha os dados da solicitação',
@@ -248,10 +403,9 @@
       content: `
         <form id="os-form" class="grid grid-cols-1 gap-4 sm:grid-cols-6">
           <div class="sm:col-span-3">
-            <label class="label" for="os-cliente">Cliente</label>
-            <select id="os-cliente" class="input" required>
-              <option value="">Selecione…</option>
-              ${optionList(lookups.clientes, o.cliente_id, (c) => c.razao_social_nome)}
+            <label class="label" for="os-solicitante">Solicitante</label>
+            <select id="os-solicitante" class="input" required>
+              ${solicitanteOptions(initialSolicitante)}
             </select>
           </div>
           <div class="sm:col-span-3">
@@ -272,7 +426,7 @@
             <label class="label" for="os-veiculo">Veículo</label>
             <select id="os-veiculo" class="input">
               <option value="">A definir</option>
-              ${optionList(lookups.veiculos, o.veiculo_id, (v) => `${v.placa} — ${v.marca} ${v.modelo}`)}
+              ${optionList(lookups.veiculos, o.veiculo_id, (v) => veiculoLabel(v))}
             </select>
           </div>
           <div class="sm:col-span-3">
@@ -286,12 +440,12 @@
             <input id="os-data" type="datetime-local" class="input" required value="${U.toDateTimeInput(o.data_hora)}" />
           </div>
           <div class="sm:col-span-3">
-            <label class="label" for="os-origem">Origem</label>
-            <input id="os-origem" class="input" required value="${U.escape(o.origem)}" placeholder="Endereço / local de saída" />
+            <label class="label" for="os-origem">Origem da OS (opcional se houver rotas)</label>
+            <input id="os-origem" class="input" value="${U.escape(o.origem)}" placeholder="Endereço / local de saída" />
           </div>
           <div class="sm:col-span-3">
-            <label class="label" for="os-destino">Destino</label>
-            <input id="os-destino" class="input" required value="${U.escape(o.destino)}" placeholder="Endereço / local de entrega" />
+            <label class="label" for="os-destino">Destino da OS (opcional se houver rotas)</label>
+            <input id="os-destino" class="input" value="${U.escape(o.destino)}" placeholder="Endereço / local de entrega" />
           </div>
           <div class="sm:col-span-6">
             <label class="label" for="os-passageiro">Passageiro / Carga</label>
@@ -300,6 +454,21 @@
           <div class="sm:col-span-6">
             <label class="label" for="os-obs">Observações</label>
             <textarea id="os-obs" class="input" rows="2">${U.escape(o.observacoes || '')}</textarea>
+          </div>
+
+          <div class="sm:col-span-6 mt-1 border-t border-slate-100 pt-4">
+            <div class="flex items-start justify-between gap-3">
+              <div>
+                <h4 class="text-sm font-bold text-slate-800">Rotas</h4>
+                <p class="text-xs text-slate-500">Uma OS pode ter uma ou várias rotas. Campos de cliente, empresa, motivo e KM são opcionais.</p>
+              </div>
+              <button type="button" class="btn-secondary" id="os-add-rota">Adicionar rota</button>
+            </div>
+            <div id="os-rotas" class="mt-3 space-y-2"></div>
+            <div class="mt-3 flex items-center justify-between rounded-lg bg-slate-50 px-3 py-2">
+              <span class="text-xs font-semibold text-slate-600">KM Total (rotas)</span>
+              <input id="os-km-total-rotas" type="number" step="0.01" min="0" class="input w-32 text-right" value="0" readonly />
+            </div>
           </div>
 
           <div class="sm:col-span-6 mt-1 border-t border-slate-100 pt-4">
@@ -341,6 +510,315 @@
         <button type="submit" form="os-form" class="btn-primary" data-save>${isEdit ? 'Salvar alterações' : 'Criar ordem de serviço'}</button>`,
       onMount(root, close) {
         const form = root.querySelector('#os-form');
+
+        function updateTotal() {
+          const total = routes.reduce((sum, r) => sum + (Number(r.km) || 0), 0);
+          root.querySelector('#os-km-total-rotas').value = total.toFixed(2);
+        }
+
+        function routeRowsHtml() {
+          if (!routes.length) {
+            return '<div class="rounded-lg border border-dashed border-slate-200 px-3 py-4 text-center text-xs text-slate-500">Nenhuma rota adicionada.</div>';
+          }
+          return routes
+            .map(
+              (r, i) => `
+              <div class="rounded-lg border border-slate-200 bg-white px-3 py-2">
+                <div class="flex items-start justify-between gap-3">
+                  <div class="min-w-0">
+                    <p class="truncate text-xs font-bold text-slate-700">${U.escape(routeDisplayLabel(r, i))}</p>
+                    <p class="truncate text-xs text-slate-500">${U.escape(`${r.cliente_id ? routeEntityLabel(r.cliente_id, lookups.clientes) : '—'} · ${r.empresa_id ? routeEntityLabel(r.empresa_id, lookups.empresas) : '—'}`)}</p>
+                  </div>
+                  <div class="flex shrink-0 items-center gap-1">
+                    <span class="rounded bg-slate-100 px-2 py-1 font-mono text-xs text-slate-700">${r.km === null || r.km === undefined || r.km === '' ? '—' : `${Number(r.km).toFixed(2)} km`}</span>
+                    <button type="button" class="btn-icon" data-route-edit="${i}" title="Editar rota">
+                      <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="m16.862 4.487 1.687-1.688a1.875 1.875 0 1 1 2.652 2.652L10.582 16.07a4.5 4.5 0 0 1-1.897 1.13L6 18l.8-2.685a4.5 4.5 0 0 1 1.13-1.897l8.932-8.931Z"/></svg>
+                    </button>
+                    <button type="button" class="btn-icon danger" data-route-del="${i}" title="Excluir rota">
+                      <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="m14.74 9-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 0 1-2.244 2.077H8.084a2.25 2.25 0 0 1-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 0 0-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 0 1 3.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 0 0-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 0 0-7.5 0"/></svg>
+                    </button>
+                  </div>
+                </div>
+                ${r.motivo ? `<p class="mt-1 text-xs text-slate-500">Motivo: ${U.escape(r.motivo)}</p>` : ''}
+              </div>`
+            )
+            .join('');
+        }
+
+        function renderRoutes() {
+          const box = root.querySelector('#os-rotas');
+          box.innerHTML = routeRowsHtml();
+          box.querySelectorAll('[data-route-edit]').forEach((btn) =>
+            btn.addEventListener('click', () => openRouteForm(Number(btn.getAttribute('data-route-edit'))))
+          );
+          box.querySelectorAll('[data-route-del]').forEach((btn) =>
+            btn.addEventListener('click', async () => {
+              const index = Number(btn.getAttribute('data-route-del'));
+              const confirmed = await RF.ui.confirm({
+                title: 'Excluir rota?',
+                message: 'A rota será removida desta ordem de serviço.',
+                confirmLabel: 'Excluir',
+                danger: true
+              });
+              if (!confirmed) return;
+              const removed = routes.splice(index, 1)[0];
+              if (removed && removed.id) deletedRouteIds.push(removed.id);
+              renderRoutes();
+            })
+          );
+          updateTotal();
+        }
+
+        function openRouteForm(index) {
+          const isNew = index === null || index === undefined;
+          const current = isNew
+            ? { cliente_id: null, empresa_id: null, motivo: '', origem: '', destino: '', km: null, origem_lat: null, origem_lng: null, destino_lat: null, destino_lng: null }
+            : routes[index];
+          const sourceState = {
+            origem: { lat: current.origem_lat || null, lng: current.origem_lng || null },
+            destino: { lat: current.destino_lat || null, lng: current.destino_lng || null }
+          };
+          const origemSourceValue = current.origem_source || sourceValueFromText(current.origem);
+          const destinoSourceValue = current.destino_source || sourceValueFromText(current.destino);
+
+          RF.ui.openModal({
+            title: isNew ? 'Adicionar rota' : 'Editar rota',
+            subtitle: isNew ? 'Preencha os dados da rota' : `ROTA ${Number(current.sequencia || index + 1)}`,
+            size: 'max-w-3xl',
+            content: `
+              <form id="rota-form" class="grid grid-cols-1 gap-4 sm:grid-cols-6">
+                <div class="sm:col-span-3">
+                  <label class="label" for="rt-cliente">Cliente da rota (opcional)</label>
+                  <select id="rt-cliente" class="input">${entitySelectOptions(lookups.clientes, current.cliente_id, 'cliente')}</select>
+                </div>
+                <div class="sm:col-span-3">
+                  <label class="label" for="rt-empresa">Empresa da rota (opcional)</label>
+                  <select id="rt-empresa" class="input">${entitySelectOptions(lookups.empresas, current.empresa_id, 'empresa')}</select>
+                </div>
+                <div class="sm:col-span-6">
+                  <label class="label" for="rt-motivo">Motivo (opcional)</label>
+                  <input id="rt-motivo" class="input" value="${U.escape(current.motivo || '')}" placeholder="Ex.: entrega, coleta, visita" />
+                </div>
+                <div class="sm:col-span-3">
+                  <label class="label" for="rt-origem-source">Origem</label>
+                  <select id="rt-origem-source" class="input">${routeSourceOptions(origemSourceValue)}</select>
+                  <input id="rt-origem" class="input mt-2" value="${U.escape(current.origem || '')}" placeholder="Endereço de origem" required />
+                  <div class="mt-2 grid grid-cols-2 gap-2">
+                    <input id="rt-origem-lat" type="number" step="any" class="input" value="${current.origem_lat === null || current.origem_lat === undefined ? '' : Number(current.origem_lat)}" placeholder="Lat (opcional)" />
+                    <input id="rt-origem-lng" type="number" step="any" class="input" value="${current.origem_lng === null || current.origem_lng === undefined ? '' : Number(current.origem_lng)}" placeholder="Lng (opcional)" />
+                  </div>
+                  <button type="button" class="btn-secondary mt-2 w-full" id="rt-origem-mapa">Selecionar no mapa</button>
+                </div>
+                <div class="sm:col-span-3">
+                  <label class="label" for="rt-destino-source">Destino</label>
+                  <select id="rt-destino-source" class="input">${routeSourceOptions(destinoSourceValue)}</select>
+                  <input id="rt-destino" class="input mt-2" value="${U.escape(current.destino || '')}" placeholder="Endereço de destino" required />
+                  <div class="mt-2 grid grid-cols-2 gap-2">
+                    <input id="rt-destino-lat" type="number" step="any" class="input" value="${current.destino_lat === null || current.destino_lat === undefined ? '' : Number(current.destino_lat)}" placeholder="Lat (opcional)" />
+                    <input id="rt-destino-lng" type="number" step="any" class="input" value="${current.destino_lng === null || current.destino_lng === undefined ? '' : Number(current.destino_lng)}" placeholder="Lng (opcional)" />
+                  </div>
+                  <button type="button" class="btn-secondary mt-2 w-full" id="rt-destino-mapa">Selecionar no mapa</button>
+                </div>
+                <div class="sm:col-span-3">
+                  <label class="label" for="rt-km">KM da rota (opcional)</label>
+                  <input id="rt-km" type="number" step="0.01" min="0" class="input" value="${current.km === null || current.km === undefined ? '' : Number(current.km)}" />
+                </div>
+                <div class="sm:col-span-3 flex items-end">
+                  <button type="button" class="btn-secondary w-full" id="rt-suggest">Sugerir KM</button>
+                </div>
+                <p class="sm:col-span-6 text-xs text-slate-500">Origem e destino podem vir de motoristas, clientes, empresas ou texto livre. Se a localização automática falhar, informe latitude e longitude manualmente. O KM pode ser ajustado depois.</p>
+              </form>`,
+            footer: `
+              <button type="button" class="btn-secondary" data-modal-close>Cancelar</button>
+              <button type="submit" form="rota-form" class="btn-primary">${isNew ? 'Adicionar rota' : 'Salvar rota'}</button>`,
+            onMount(routeRoot, closeRoute) {
+              const routeForm = routeRoot.querySelector('#rota-form');
+              const clienteSel = routeRoot.querySelector('#rt-cliente');
+              const empresaSel = routeRoot.querySelector('#rt-empresa');
+              const origemInput = routeRoot.querySelector('#rt-origem');
+              const destinoInput = routeRoot.querySelector('#rt-destino');
+              const origemSourceSel = routeRoot.querySelector('#rt-origem-source');
+              const destinoSourceSel = routeRoot.querySelector('#rt-destino-source');
+
+              function coordInput(kind, axis) {
+                return routeRoot.querySelector('#rt-' + kind + '-' + axis);
+              }
+
+              function validPoint(point) {
+                return !!point && Number.isFinite(Number(point.lat)) && Number.isFinite(Number(point.lng)) &&
+                  point.lat !== null && point.lat !== '' && point.lng !== null && point.lng !== '';
+              }
+
+              function readCoords(kind) {
+                const lat = coordInput(kind, 'lat').value.trim();
+                const lng = coordInput(kind, 'lng').value.trim();
+                if (!lat || !lng) return null;
+                const point = { lat: Number(lat), lng: Number(lng) };
+                return validPoint(point) ? point : null;
+              }
+
+              function writeCoords(kind, point) {
+                coordInput(kind, 'lat').value = validPoint(point) ? String(point.lat) : '';
+                coordInput(kind, 'lng').value = validPoint(point) ? String(point.lng) : '';
+                sourceState[kind] = validPoint(point) ? { lat: Number(point.lat), lng: Number(point.lng) } : { lat: null, lng: null };
+              }
+
+              clienteSel.addEventListener('change', () => {
+                const [prefix, idRaw] = String(clienteSel.value).split(':');
+                if (prefix !== 'cliente' || !idRaw || empresaSel.value) return;
+                const cliente = (lookups.clientes || []).find((c) => Number(c.id) === Number(idRaw));
+                if (cliente && cliente.empresa_id) empresaSel.value = 'empresa:' + cliente.empresa_id;
+              });
+
+              function fillFromSource(kind, value) {
+                const [prefix, idRaw] = String(value).split(':');
+                if (prefix === 'livre' || !idRaw) {
+                  writeCoords(kind, null);
+                  return;
+                }
+                const list = prefix === 'motorista' ? lookups.motoristas : prefix === 'cliente' ? lookups.clientes : lookups.empresas;
+                const entity = (list || []).find((i) => Number(i.id) === Number(idRaw));
+                writeCoords(kind, entity ? { lat: entity.latitude, lng: entity.longitude } : null);
+                if (entity && entity.endereco) routeRoot.querySelector('#rt-' + kind).value = entity.endereco;
+              }
+
+              routeRoot.querySelector('#rt-origem-source').addEventListener('change', (e) => fillFromSource('origem', e.target.value));
+              routeRoot.querySelector('#rt-destino-source').addEventListener('change', (e) => fillFromSource('destino', e.target.value));
+              origemInput.addEventListener('input', () => { writeCoords('origem', null); origemSourceSel.value = 'livre'; });
+              destinoInput.addEventListener('input', () => { writeCoords('destino', null); destinoSourceSel.value = 'livre'; });
+              ['origem', 'destino'].forEach((kind) => {
+                ['lat', 'lng'].forEach((axis) => {
+                  coordInput(kind, axis).addEventListener('input', () => { sourceState[kind] = readCoords(kind); });
+                });
+                routeRoot.querySelector('#rt-' + kind + '-mapa').addEventListener('click', () => {
+                  const point = readCoords(kind);
+                  geo.openMapPicker(routeRoot.querySelector('#rt-' + kind), {
+                    latitude: point ? point.lat : null,
+                    longitude: point ? point.lng : null
+                  }, (saved) => writeCoords(kind, { lat: saved.lat, lng: saved.lng }));
+                });
+              });
+
+              routeRoot.querySelector('#rt-suggest').addEventListener('click', async () => {
+                const btn = routeRoot.querySelector('#rt-suggest');
+                const origemText = origemInput.value.trim();
+                const destinoText = destinoInput.value.trim();
+                if (!origemText || !destinoText) {
+                  RF.ui.toast('Preencha origem e destino para sugerir KM.', 'warning');
+                  return;
+                }
+                btn.disabled = true;
+                btn.textContent = 'Calculando…';
+                RF.ui.loading(true);
+                try {
+                  let a = readCoords('origem') || sourceState.origem;
+                  let b = readCoords('destino') || sourceState.destino;
+                  let origemErro = '';
+                  let destinoErro = '';
+                  if (!validPoint(a)) {
+                    try {
+                      const found = await geo.geocode(origemText);
+                      if (found) {
+                        a = found;
+                        writeCoords('origem', found);
+                      } else {
+                        origemErro = 'Não foi possível localizar a origem.';
+                      }
+                    } catch (err) {
+                      origemErro = U.errorMessage(err);
+                    }
+                  }
+                  if (!validPoint(b)) {
+                    try {
+                      const found = await geo.geocode(destinoText);
+                      if (found) {
+                        b = found;
+                        writeCoords('destino', found);
+                      } else {
+                        destinoErro = 'Não foi possível localizar o destino.';
+                      }
+                    } catch (err) {
+                      destinoErro = U.errorMessage(err);
+                    }
+                  }
+                  if (!validPoint(a) || !validPoint(b)) {
+                    const fallback = validPoint(a)
+                      ? 'Não foi possível localizar o destino. Informe lat/lng manualmente.'
+                      : 'Não foi possível localizar a origem. Informe lat/lng manualmente.';
+                    throw new Error([origemErro, destinoErro].filter(Boolean).join(' ') || fallback);
+                  }
+                  routeRoot.querySelector('#rt-km').value = await geo.routeDistanceKm(a, b);
+                } catch (err) {
+                  RF.ui.toast(U.errorMessage(err), 'warning');
+                } finally {
+                  RF.ui.loading(false);
+                  btn.disabled = false;
+                  btn.textContent = 'Sugerir KM';
+                }
+              });
+
+              routeForm.addEventListener('submit', (event) => {
+                event.preventDefault();
+                if (!routeForm.reportValidity()) return;
+                const kmValue = routeRoot.querySelector('#rt-km').value.trim();
+                const origemPoint = readCoords('origem') || sourceState.origem || {};
+                const destinoPoint = readCoords('destino') || sourceState.destino || {};
+                const saved = {
+                  ...current,
+                  cliente_id: String(clienteSel.value).startsWith('cliente:') ? Number(String(clienteSel.value).split(':')[1]) : null,
+                  empresa_id: String(empresaSel.value).startsWith('empresa:') ? Number(String(empresaSel.value).split(':')[1]) : null,
+                  motivo: routeRoot.querySelector('#rt-motivo').value.trim() || null,
+                  origem: origemInput.value.trim(),
+                  destino: destinoInput.value.trim(),
+                  origem_source: origemSourceSel.value,
+                  destino_source: destinoSourceSel.value,
+                  km: kmValue === '' ? null : Number(kmValue),
+                  origem_lat: origemPoint.lat || null,
+                  origem_lng: origemPoint.lng || null,
+                  destino_lat: destinoPoint.lat || null,
+                  destino_lng: destinoPoint.lng || null,
+                  sequencia: isNew ? routes.length + 1 : current.sequencia
+                };
+                if (isNew) routes.push(saved);
+                else routes[index] = saved;
+                closeRoute();
+                renderRoutes();
+              });
+            }
+          });
+        }
+
+        renderRoutes();
+        root.querySelector('#os-add-rota').addEventListener('click', () => openRouteForm(null));
+
+        async function persistRoutes(osId) {
+          if (deletedRouteIds.length) {
+            const { error } = await sb.from('ordem_servico_rotas').delete().in('id', deletedRouteIds);
+            if (error) throw error;
+          }
+          for (let i = 0; i < routes.length; i++) {
+            const r = routes[i];
+            const row = {
+              ordem_servico_id: osId,
+              sequencia: i + 1,
+              cliente_id: r.cliente_id || null,
+              empresa_id: r.empresa_id || null,
+              motivo: r.motivo || null,
+              origem: r.origem,
+              destino: r.destino,
+              km: r.km === null || r.km === undefined || r.km === '' ? null : Number(r.km),
+              origem_lat: r.origem_lat || null,
+              origem_lng: r.origem_lng || null,
+              destino_lat: r.destino_lat || null,
+              destino_lng: r.destino_lng || null
+            };
+            const result = r.id
+              ? await sb.from('ordem_servico_rotas').update(row).eq('id', r.id)
+              : await sb.from('ordem_servico_rotas').insert(row);
+            if (result.error) throw result.error;
+          }
+        }
+
         form.addEventListener('submit', async (event) => {
           event.preventDefault();
           if (!form.reportValidity()) return;
@@ -350,20 +828,33 @@
             RF.ui.toast('O KM final não pode ser menor que o KM inicial.', 'error');
             return;
           }
+          const [solicitanteTipo, solicitanteIdRaw] = String(root.querySelector('#os-solicitante').value).split(':');
+          const solicitanteId = Number(solicitanteIdRaw) || null;
+          if (!solicitanteTipo || !solicitanteId) {
+            RF.ui.toast('Selecione um solicitante.', 'warning');
+            return;
+          }
+          const origemText = root.querySelector('#os-origem').value.trim();
+          const destinoText = root.querySelector('#os-destino').value.trim();
+          const totalKm = routes.reduce((sum, r) => sum + (Number(r.km) || 0), 0);
           const saveBtn = root.querySelector('[data-save]');
           saveBtn.disabled = true;
           saveBtn.textContent = 'Salvando…';
           RF.ui.loading(true);
 
           const payload = {
-            cliente_id: Number(root.querySelector('#os-cliente').value),
+            cliente_id: solicitanteTipo === 'cliente' ? solicitanteId : null,
+            solicitante_tipo: solicitanteTipo,
+            solicitante_id: solicitanteId,
+            solicitante_empresa_id: solicitanteTipo === 'empresa' ? solicitanteId : null,
+            km_total_rotas: totalKm,
             tipo_servico_id: Number(root.querySelector('#os-tipo').value),
             motorista_id: root.querySelector('#os-motorista').value ? Number(root.querySelector('#os-motorista').value) : null,
             veiculo_id: root.querySelector('#os-veiculo').value ? Number(root.querySelector('#os-veiculo').value) : null,
             status: root.querySelector('#os-status').value,
             data_hora: new Date(root.querySelector('#os-data').value).toISOString(),
-            origem: root.querySelector('#os-origem').value.trim(),
-            destino: root.querySelector('#os-destino').value.trim(),
+            origem: origemText || (routes[0] ? routes[0].origem : 'Não informado'),
+            destino: destinoText || (routes.length ? routes[routes.length - 1].destino : 'Não informado'),
             passageiro_carga: root.querySelector('#os-passageiro').value.trim() || null,
             observacoes: root.querySelector('#os-obs').value.trim() || null,
             km_inicial: kmInicial,
@@ -374,21 +865,25 @@
             valor_repasse: U.toNumber(root.querySelector('#os-vrep').value)
           };
 
+          let osId = o.id;
           try {
             if (isEdit) {
-              const { error } = await sb.from('ordens_servico').update(payload).eq('id', o.id);
+              const { error } = await sb.from('ordens_servico').update(payload).eq('id', osId);
               if (error) throw error;
             } else {
-              const { error } = await sb.from('ordens_servico').insert(payload);
+              const { data, error } = await sb.from('ordens_servico').insert(payload).select('id').single();
               if (error) throw error;
+              osId = data.id;
+            }
+            try {
+              await persistRoutes(osId);
+            } catch (err) {
+              RF.ui.toast('OS salva, mas algumas rotas não foram sincronizadas: ' + U.errorMessage(err), 'warning');
             }
             close();
             RF.ui.toast(isEdit ? 'Ordem de serviço atualizada.' : 'Ordem de serviço criada.');
-            if (isEdit) {
-              openDetail(o.id);
-            } else {
-              await refreshList();
-            }
+            await refreshList();
+            if (isEdit) openDetail(osId);
           } catch (err) {
             RF.ui.toast(U.errorMessage(err), 'error');
           } finally {
@@ -437,7 +932,7 @@
             <textarea id="ex-obs" class="input" rows="3">${U.escape(o.observacoes || '')}</textarea>
           </div>
           <p class="sm:col-span-2 rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-500">
-            KM total calculado automaticamente: <strong>${U.number(Math.max(0, Number(o.km_final || 0) - Number(o.km_inicial || 0)), 2)}</strong> km (atual).
+            KM odômetro calculado automaticamente: <strong>${U.number(Math.max(0, Number(o.km_final || 0) - Number(o.km_inicial || 0)), 2)}</strong> km (atual).
           </p>
         </form>`,
       footer: `
@@ -512,6 +1007,8 @@
     const totals = financeTotals(o);
     const anexos = o.anexos_ordem_servico || [];
     const gastos = o.gastos_servico || [];
+    const rotas = o.rotas || [];
+    const solicitante = solicitanteEntity(o);
 
     const anexosHtml = anexos.length
       ? `<div class="grid grid-cols-3 gap-2 sm:grid-cols-4 md:grid-cols-5">${anexos.map((a) => fileCard(a.url_arquivo, a.nome_arquivo, 'anexo', a.id)).join('')}</div>`
@@ -545,6 +1042,24 @@
         </div>`
       : '<p class="text-sm text-slate-500">Nenhum gasto lançado.</p>';
 
+    const rotasHtml = rotas.length
+      ? `<div class="space-y-2">
+          ${rotas
+            .map(
+              (r, i) => `
+              <div class="rounded-lg border border-slate-200 bg-white p-3">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="min-w-0 truncate text-xs font-bold text-slate-700">${U.escape(routeDisplayLabel(r, i))}</span>
+                  <span class="rounded bg-slate-100 px-2 py-1 font-mono text-xs text-slate-700">${r.km === null || r.km === undefined || r.km === '' ? '—' : `${Number(r.km).toFixed(2)} km`}</span>
+                </div>
+                <p class="mt-1 text-xs text-slate-500">${U.escape(`${r.cliente_id ? routeEntityLabel(r.cliente_id, lookups.clientes) : '—'} · ${r.empresa_id ? routeEntityLabel(r.empresa_id, lookups.empresas) : '—'}`)}</p>
+                ${r.motivo ? `<p class="mt-1 text-xs text-slate-500">Motivo: ${U.escape(r.motivo)}</p>` : ''}
+              </div>`
+            )
+            .join('')}
+        </div>`
+      : '<p class="text-sm text-slate-500">Nenhuma rota cadastrada nesta ordem de serviço.</p>';
+
     return `
       <div class="space-y-5">
         <div class="flex flex-wrap items-center justify-between gap-3">
@@ -556,19 +1071,16 @@
         </div>
 
         <dl class="grid grid-cols-1 gap-4 rounded-xl border border-slate-200 bg-slate-50/60 p-4 sm:grid-cols-2 lg:grid-cols-3">
-          ${RF.ui.infoRow('Cliente', U.escape(o.clientes ? o.clientes.razao_social_nome : '—'))}
-          ${RF.ui.infoRow('Documento', U.escape(o.clientes ? o.clientes.cnpj_cpf : '—'))}
-          ${RF.ui.infoRow('WhatsApp', U.escape(o.clientes ? o.clientes.contato_whatsapp : '—'))}
+          ${RF.ui.infoRow('Solicitante', U.escape(solicitanteLabel(o)))}
+          ${RF.ui.infoRow('Tipo de solicitante', solicitanteTipo(o) === 'empresa' ? 'Empresa' : solicitanteTipo(o) === 'cliente' ? 'Cliente' : '—')}
+          ${RF.ui.infoRow('Documento', U.escape(solicitante ? solicitante.cnpj_cpf : '—'))}
+          ${RF.ui.infoRow('WhatsApp', U.escape(solicitante ? solicitante.contato_whatsapp : '—'))}
           ${RF.ui.infoRow('Motorista', U.escape(o.motoristas ? o.motoristas.nome : 'A definir'))}
-          ${RF.ui.infoRow('Veículo', U.escape(o.veiculos ? `${o.veiculos.placa} — ${o.veiculos.marca} ${o.veiculos.modelo}` : '—'))}
+          ${RF.ui.infoRow('Veículo', U.escape(veiculoLabel(o.veiculos)))}
           ${RF.ui.infoRow('Passageiro / Carga', U.escape(o.passageiro_carga || '—'))}
           <div class="sm:col-span-2 lg:col-span-3">
-            <dt class="text-[11px] font-semibold uppercase tracking-wide text-slate-400">Rota</dt>
-            <dd class="mt-1 flex flex-col gap-1 text-sm text-slate-800 sm:flex-row sm:items-center sm:gap-3">
-              <span class="rounded-md bg-white px-2 py-1 ring-1 ring-slate-200">${U.escape(o.origem)}</span>
-              <svg class="hidden h-4 w-4 shrink-0 text-slate-400 sm:block" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M13.5 4.5 21 12m0 0-7.5 7.5M21 12H3"/></svg>
-              <span class="rounded-md bg-white px-2 py-1 ring-1 ring-slate-200">${U.escape(o.destino)}</span>
-            </dd>
+            <dt class="text-[11px] font-semibold uppercase tracking-wide text-slate-400">Rotas</dt>
+            <dd class="mt-2 space-y-2 text-sm text-slate-800">${rotasHtml}</dd>
           </div>
           <div class="sm:col-span-2 lg:col-span-3">
             <dt class="text-[11px] font-semibold uppercase tracking-wide text-slate-400">Observações</dt>
@@ -576,7 +1088,7 @@
           </div>
         </dl>
 
-        <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <div class="grid grid-cols-2 gap-3 sm:grid-cols-5">
           <div class="rounded-lg border border-slate-200 p-3">
             <p class="text-[10px] font-bold uppercase tracking-wide text-slate-400">KM inicial</p>
             <p class="mt-1 text-lg font-bold text-slate-800">${U.number(o.km_inicial, 2)}</p>
@@ -586,8 +1098,12 @@
             <p class="mt-1 text-lg font-bold text-slate-800">${U.number(o.km_final, 2)}</p>
           </div>
           <div class="rounded-lg border border-slate-200 p-3">
-            <p class="text-[10px] font-bold uppercase tracking-wide text-slate-400">KM total</p>
-            <p class="mt-1 text-lg font-bold text-brand-700">${U.number(o.km_total, 2)}</p>
+            <p class="text-[10px] font-bold uppercase tracking-wide text-slate-400">KM odômetro</p>
+            <p class="mt-1 text-lg font-bold text-slate-800">${U.number(o.km_total, 2)}</p>
+          </div>
+          <div class="rounded-lg border border-brand-200 bg-brand-50/60 p-3">
+            <p class="text-[10px] font-bold uppercase tracking-wide text-brand-700">KM total (rotas)</p>
+            <p class="mt-1 text-lg font-bold text-brand-700">${U.number(o.km_total_rotas !== undefined && o.km_total_rotas !== null ? o.km_total_rotas : U.sum(rotas, (r) => r.km), 2)}</p>
           </div>
           <div class="rounded-lg border border-slate-200 p-3">
             <p class="text-[10px] font-bold uppercase tracking-wide text-slate-400">Duração</p>
@@ -642,16 +1158,24 @@
 
   async function openDetail(id) {
     RF.ui.loading(true);
-    const { data, error } = await sb.from('ordens_servico').select(SELECT).eq('id', id).maybeSingle();
+    const [osResult, rotasResult] = await Promise.all([
+      sb.from('ordens_servico').select(SELECT).eq('id', id).maybeSingle(),
+      sb.from('ordem_servico_rotas').select('*').eq('ordem_servico_id', id).order('sequencia', { ascending: true })
+    ]);
     RF.ui.loading(false);
-    if (error) {
-      RF.ui.toast(U.errorMessage(error), 'error');
+    if (osResult.error) {
+      RF.ui.toast(U.errorMessage(osResult.error), 'error');
       return;
     }
+    if (rotasResult.error) {
+      RF.ui.toast(U.errorMessage(rotasResult.error), 'warning');
+    }
+    const data = osResult.data;
     if (!data) {
       RF.ui.toast('Ordem de serviço não encontrada.', 'warning');
       return;
     }
+    data.rotas = rotasResult.data || [];
 
     if (RF.auth.isMotorista()) {
       const motoristaId = RF.app.getMotoristaId();
@@ -666,7 +1190,7 @@
 
     RF.ui.openModal({
       title: `Ordem de serviço #${data.id}`,
-      subtitle: data.clientes ? data.clientes.razao_social_nome : '',
+      subtitle: solicitanteLabel(data),
       size: 'max-w-5xl',
       content: detailContent(data),
       footer: `
@@ -806,7 +1330,7 @@
     RF.ui.loading(true);
     let query = sb
       .from('ordens_servico')
-      .select('id, data_hora, status, clientes (razao_social_nome), motoristas (nome)')
+      .select('id, data_hora, status, cliente_id, solicitante_tipo, solicitante_id, clientes (razao_social_nome), empresas (razao_social_nome), motoristas (nome)')
       .order('data_hora', { ascending: false })
       .limit(200);
 
@@ -827,7 +1351,7 @@
     const osOptions = orders
       .map(
         (o) =>
-          `<option value="${o.id}"${selectedOsId && String(o.id) === String(selectedOsId) ? ' selected' : ''}>#${o.id} — ${U.escape(o.clientes ? o.clientes.razao_social_nome : 'Sem cliente')} — ${U.date(o.data_hora)} (${U.escape(o.status)})</option>`
+          `<option value="${o.id}"${selectedOsId && String(o.id) === String(selectedOsId) ? ' selected' : ''}>#${o.id} — ${U.escape(solicitanteLabel(o) === '—' ? 'Sem solicitante' : solicitanteLabel(o))} — ${U.date(o.data_hora)} (${U.escape(o.status)})</option>`
       )
       .join('');
 
@@ -1015,8 +1539,7 @@
                 ${optionList(lookups.motoristas, '', (m) => m.nome)}
               </select>
               <select id="os-fcliente" class="input">
-                <option value="">Todos os clientes</option>
-                ${optionList(lookups.clientes, '', (c) => c.razao_social_nome)}
+                ${solicitanteOptions(filters.cliente, 'Todos os solicitantes')}
               </select>`}
             <div class="${isMotorista ? 'lg:col-span-2' : 'lg:col-span-1'} grid grid-cols-2 gap-2">
               <input id="os-fstart" type="date" class="input" title="Data inicial" />
@@ -1033,9 +1556,9 @@
           <div class="table-wrap">
             <table class="data-table">
               <thead><tr>
-                <th>OS</th><th>Data</th><th>Cliente</th><th>Rota</th><th>Motorista</th>
+                <th>OS</th><th>Data</th><th>Solicitante</th><th>Rota</th><th>Motorista</th>
                 <th class="hidden lg:table-cell">Veículo</th><th>Status</th>
-                ${RF.auth.canSeeFinance() ? '<th>Valor</th>' : ''}<th></th>
+                <th>KM total</th><th></th>
               </tr></thead>
               <tbody id="ordens-tbody"></tbody>
             </table>

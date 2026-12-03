@@ -108,7 +108,7 @@
           </div>
           <div class="sm:col-span-2">
             <label class="label" for="vc-placa">Placa</label>
-            <input id="vc-placa" class="input font-mono uppercase" required data-mask="plate" maxlength="7" value="${U.escape(v.placa)}" />
+            <input id="vc-placa" class="input font-mono uppercase" data-mask="plate" maxlength="7" value="${U.escape(v.placa)}" />
           </div>
           ${supportsAtivo ? `
           <div class="sm:col-span-2">
@@ -134,7 +134,7 @@
           const payload = {
             marca: root.querySelector('#vc-marca').value.trim(),
             modelo: root.querySelector('#vc-modelo').value.trim(),
-            placa: root.querySelector('#vc-placa').value.trim().toUpperCase()
+            placa: root.querySelector('#vc-placa').value.trim().toUpperCase() || null
           };
           if (supportsAtivo) {
             const chk = root.querySelector('#vc-ativo');
